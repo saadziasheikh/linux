@@ -4,6 +4,27 @@
  * Synopsys DesignWare eDMA core driver
  *
  * Author: Gustavo Pimentel <gustavo.pimentel@synopsys.com>
+ *
+ * IP-agnostic dmaengine glue for Synopsys DesignWare eDMA (legacy) and
+ * HDMA (Hyper DMA). HW-specific behavior is dispatched through the
+ * dw_edma_core_ops vtable, attached by either dw_edma_v0_core_register()
+ * (legacy eDMA) or dw_hdma_v0_core_register() (HDMA).
+ *
+ * Most of this file is shared between both IPs. The few eDMA-only or
+ * HDMA-only parts are tagged in the per-function comments below:
+ *   [shared]    — used by both eDMA and HDMA
+ *   [eDMA only] — invoked only on the legacy eDMA path
+ *   [HDMA only] — invoked only on the HDMA path
+ *
+ * Notable HDMA-specific bits:
+ *   - dw_edma_chan.non_ll              (non-LL mode flag)
+ *   - peripheral_config handling in    (slave_config extension for non-LL)
+ *     dw_edma_device_config()
+ *
+ * Notable eDMA-only bits:
+ *   - dw_edma.lock                     (legacy register access serialization)
+ *   - dw_edma_emul_irq_*               (emulated-doorbell IRQ — HDMA's
+ *                                       db_offset/ack_emulated_irq are stubs)
  */
 
 #include <linux/module.h>
@@ -23,12 +44,20 @@
 #include "../dmaengine.h"
 #include "../virt-dma.h"
 
+/* Recover the dw_edma_desc that embeds the given virt_dma_desc. */
 static inline
 struct dw_edma_desc *vd2dw_edma_desc(struct virt_dma_desc *vd)
 {
 	return container_of(vd, struct dw_edma_desc, vd);
 }
 
+/*
+ * Translate a CPU physical address to a PCIe bus address using the
+ * platform-specific hook (if provided). Used when programming SAR/DAR in
+ * descriptors — these must be the address the device will put on the wire,
+ * which may differ from CPU physical on some platforms (e.g., with iATU).
+ * Falls through to identity mapping when no platform hook exists.
+ */
 static inline
 u64 dw_edma_get_pci_address(struct dw_edma_chan *chan, phys_addr_t cpu_addr)
 {
@@ -40,6 +69,11 @@ u64 dw_edma_get_pci_address(struct dw_edma_chan *chan, phys_addr_t cpu_addr)
 	return cpu_addr;
 }
 
+/*
+ * Allocate a new burst (one sg-entry's worth of metadata) and link it into
+ * the given chunk's burst list. First burst becomes the list head; subsequent
+ * bursts are appended. Returns NULL on allocation failure.
+ */
 static struct dw_edma_burst *dw_edma_alloc_burst(struct dw_edma_chunk *chunk)
 {
 	struct dw_edma_burst *burst;
@@ -62,6 +96,17 @@ static struct dw_edma_burst *dw_edma_alloc_burst(struct dw_edma_chunk *chunk)
 	return burst;
 }
 
+/*
+ * Allocate a new chunk and link it into the given desc's chunk list.
+ *
+ * Each chunk represents one round of refilling the channel's fixed LL region.
+ * The chunk's `cb` (Cycle Bit) alternates per chunk so consecutive chunks
+ * have inverted CB phases — matching the engine's CCS toggle on link wrap.
+ *
+ * The chunk's ll_region is set to point at the channel's pre-allocated LL
+ * memory (the same SRAM region every chunk overwrites). First chunk becomes
+ * the head; subsequent chunks are appended.
+ */
 static struct dw_edma_chunk *dw_edma_alloc_chunk(struct dw_edma_desc *desc)
 {
 	struct dw_edma_chip *chip = desc->chan->dw->chip;
@@ -107,6 +152,11 @@ static struct dw_edma_chunk *dw_edma_alloc_chunk(struct dw_edma_desc *desc)
 	return chunk;
 }
 
+/*
+ * Allocate a top-level desc (one transfer request) with its first chunk.
+ * Caller will populate bursts via dw_edma_alloc_burst() and may create
+ * additional chunks if the transfer spans more bursts than the LL region holds.
+ */
 static struct dw_edma_desc *dw_edma_alloc_desc(struct dw_edma_chan *chan)
 {
 	struct dw_edma_desc *desc;
@@ -124,6 +174,8 @@ static struct dw_edma_desc *dw_edma_alloc_desc(struct dw_edma_chan *chan)
 	return desc;
 }
 
+/* Free all bursts attached to a chunk. Called when a chunk is dispatched
+ * (descriptors already in SRAM) or when teardown is required. */
 static void dw_edma_free_burst(struct dw_edma_chunk *chunk)
 {
 	struct dw_edma_burst *child, *_next;
@@ -140,6 +192,7 @@ static void dw_edma_free_burst(struct dw_edma_chunk *chunk)
 	chunk->burst = NULL;
 }
 
+/* Free all chunks attached to a desc and their bursts. */
 static void dw_edma_free_chunk(struct dw_edma_desc *desc)
 {
 	struct dw_edma_chunk *child, *_next;
@@ -160,17 +213,30 @@ static void dw_edma_free_chunk(struct dw_edma_desc *desc)
 	desc->chunk = NULL;
 }
 
+/* Free the entire desc tree (chunks + bursts + desc itself). */
 static void dw_edma_free_desc(struct dw_edma_desc *desc)
 {
 	dw_edma_free_chunk(desc);
 	kfree(desc);
 }
 
+/* vchan callback: free a desc that the vchan framework is releasing. */
 static void vchan_free_desc(struct virt_dma_desc *vdesc)
 {
 	dw_edma_free_desc(vd2dw_edma_desc(vdesc));
 }
 
+/*
+ * Push the next chunk of the next-pending desc to hardware.
+ *
+ * Pulls the next desc from vchan, takes its first chunk, calls into
+ * dw_edma_core_start() which writes descriptors into the channel's LL
+ * region and rings the doorbell. After dispatch, the chunk is freed
+ * (descriptors now live in SRAM, not kernel heap).
+ *
+ * Returns 1 if a chunk was dispatched, 0 if no pending work.
+ * Called from issue_pending and from done IRQ when more chunks remain.
+ */
 static int dw_edma_start_transfer(struct dw_edma_chan *chan)
 {
 	struct dw_edma *dw = chan->dw;
@@ -201,6 +267,11 @@ static int dw_edma_start_transfer(struct dw_edma_chan *chan)
 	return 1;
 }
 
+/*
+ * dmaengine callback: report channel capabilities to clients. Sets the
+ * supported direction(s) for this channel based on its wr/rd nature and
+ * whether the engine is locally controlled (CHIP_LOCAL) or remote.
+ */
 static void dw_edma_device_caps(struct dma_chan *dchan,
 				struct dma_slave_caps *caps)
 {
@@ -219,6 +290,15 @@ static void dw_edma_device_caps(struct dma_chan *dchan,
 	}
 }
 
+/*
+ * [shared, HDMA-aware] dmaengine callback: apply slave configuration from the client.
+ *
+ * For HDMA, optionally also handles a "peripheral_config" extension that
+ * lets the client force non-LL mode (eDMA always uses LL — no such option).
+ * Validates that non-LL is only requested when the chip supports it, then
+ * caches the slave_config in the channel. Marks the channel as configured —
+ * required before any prep_*/issue_pending.
+ */
 static int dw_edma_device_config(struct dma_chan *dchan,
 				 struct dma_slave_config *config)
 {
@@ -267,6 +347,11 @@ static int dw_edma_device_config(struct dma_chan *dchan,
 	return 0;
 }
 
+/*
+ * dmaengine callback: pause an active channel. Sets EDMA_REQ_PAUSE which
+ * is honored by dw_edma_done_interrupt when the current chunk completes.
+ * Pause is not immediate — the engine finishes its current chunk first.
+ */
 static int dw_edma_device_pause(struct dma_chan *dchan)
 {
 	struct dw_edma_chan *chan = dchan2dw_edma_chan(dchan);
@@ -284,6 +369,10 @@ static int dw_edma_device_pause(struct dma_chan *dchan)
 	return err;
 }
 
+/*
+ * dmaengine callback: resume a paused channel. Returns to EDMA_ST_BUSY
+ * and kicks the next chunk via dw_edma_start_transfer.
+ */
 static int dw_edma_device_resume(struct dma_chan *dchan)
 {
 	struct dw_edma_chan *chan = dchan2dw_edma_chan(dchan);
@@ -303,6 +392,12 @@ static int dw_edma_device_resume(struct dma_chan *dchan)
 	return err;
 }
 
+/*
+ * dmaengine callback: terminate all in-flight transfers on this channel.
+ * Handles various pre-existing channel states (PAUSE, IDLE, false-BUSY)
+ * cleanly. Requests EDMA_REQ_STOP if active, which is honored by the ISR
+ * on next interrupt. Releases all pending descriptors.
+ */
 static int dw_edma_device_terminate_all(struct dma_chan *dchan)
 {
 	struct dw_edma_chan *chan = dchan2dw_edma_chan(dchan);
@@ -331,6 +426,11 @@ static int dw_edma_device_terminate_all(struct dma_chan *dchan)
 	return err;
 }
 
+/*
+ * dmaengine callback: hand all submitted descriptors to vchan's issued
+ * queue and kick the engine if idle. This is the trigger that moves
+ * client-submitted descriptors into hardware execution.
+ */
 static void dw_edma_device_issue_pending(struct dma_chan *dchan)
 {
 	struct dw_edma_chan *chan = dchan2dw_edma_chan(dchan);
@@ -348,6 +448,11 @@ static void dw_edma_device_issue_pending(struct dma_chan *dchan)
 	spin_unlock_irqrestore(&chan->vc.lock, flags);
 }
 
+/*
+ * dmaengine callback: report transfer status (cookie progress + residue).
+ * Computes remaining bytes from desc->alloc_sz - desc->xfer_sz when a
+ * matching descriptor is still in vchan.
+ */
 static enum dma_status
 dw_edma_device_tx_status(struct dma_chan *dchan, dma_cookie_t cookie,
 			 struct dma_tx_state *txstate)
@@ -384,6 +489,21 @@ ret_residue:
 	return ret;
 }
 
+/*
+ * Core transfer builder — called by prep_slave_sg / prep_cyclic / prep_interleaved.
+ *
+ * Validates direction matches the channel, then for each burst in the requested
+ * transfer:
+ *   - allocates a dw_edma_burst (kzalloc) with SAR/DAR/size
+ *   - when current chunk reaches ll_max (or 1 in non-LL mode), allocates a new chunk
+ *
+ * Returns the dmaengine descriptor handle for the client to submit.
+ *
+ * Address handling: for direction-vs-channel mismatch interpretation, see the
+ * "Local Root Port/End-point vs Remote End-point" ASCII diagram below — the
+ * driver supports two role models depending on whether eDMA is at the host or
+ * endpoint side.
+ */
 static struct dma_async_tx_descriptor *
 dw_edma_device_transfer(struct dw_edma_transfer *xfer)
 {
@@ -576,6 +696,7 @@ err_alloc:
 	return NULL;
 }
 
+/* dmaengine callback: build a scatter-gather transfer from a sg-list. */
 static struct dma_async_tx_descriptor *
 dw_edma_device_prep_slave_sg(struct dma_chan *dchan, struct scatterlist *sgl,
 			     unsigned int len,
@@ -594,6 +715,10 @@ dw_edma_device_prep_slave_sg(struct dma_chan *dchan, struct scatterlist *sgl,
 	return dw_edma_device_transfer(&xfer);
 }
 
+/*
+ * dmaengine callback: build a cyclic transfer (audio-style, where the same
+ * region is filled repeatedly until terminated).
+ */
 static struct dma_async_tx_descriptor *
 dw_edma_device_prep_dma_cyclic(struct dma_chan *dchan, dma_addr_t paddr,
 			       size_t len, size_t count,
@@ -613,6 +738,10 @@ dw_edma_device_prep_dma_cyclic(struct dma_chan *dchan, dma_addr_t paddr,
 	return dw_edma_device_transfer(&xfer);
 }
 
+/*
+ * dmaengine callback: build an interleaved transfer with optional
+ * inter-chunk gap (ICG). Used for 2D-like DMA patterns.
+ */
 static struct dma_async_tx_descriptor *
 dw_edma_device_prep_interleaved_dma(struct dma_chan *dchan,
 				    struct dma_interleaved_template *ilt,
@@ -629,6 +758,11 @@ dw_edma_device_prep_interleaved_dma(struct dma_chan *dchan,
 	return dw_edma_device_transfer(&xfer);
 }
 
+/*
+ * Populate the dmaengine tx_result with success/failure and residue bytes,
+ * to be reported via the client's callback_result. Computed from the
+ * desc's alloc_sz minus xfer_sz at the time of callback.
+ */
 static void dw_hdma_set_callback_result(struct virt_dma_desc *vd,
 					enum dmaengine_tx_result result)
 {
@@ -648,6 +782,19 @@ static void dw_hdma_set_callback_result(struct virt_dma_desc *vd,
 	res->residue = residue;
 }
 
+/*
+ * Done-IRQ handler for one channel.
+ *
+ * Pulls the active desc from vchan and decides next step based on the
+ * channel's pending request and chunks remaining:
+ *   - REQ_NONE: if more chunks → start next chunk. Otherwise complete the
+ *     desc (vchan_cookie_complete fires the client callback).
+ *   - REQ_STOP: complete the desc as terminated, mark channel idle.
+ *   - REQ_PAUSE: leave desc in queue, mark channel paused.
+ *
+ * Called from dw_edma_v0_core_handle_int / dw_hdma_v0_core_handle_int
+ * after the HW-specific ISR demuxes the channel.
+ */
 static void dw_edma_done_interrupt(struct dw_edma_chan *chan)
 {
 	struct dw_edma_desc *desc;
@@ -691,6 +838,11 @@ static void dw_edma_done_interrupt(struct dw_edma_chan *chan)
 	spin_unlock_irqrestore(&chan->vc.lock, flags);
 }
 
+/*
+ * Abort-IRQ handler for one channel. Treats the active desc as failed
+ * (DMA_TRANS_ABORTED), completes its vchan cookie so the client is
+ * notified, and resets channel state to IDLE.
+ */
 static void dw_edma_abort_interrupt(struct dw_edma_chan *chan)
 {
 	struct virt_dma_desc *vd;
@@ -708,6 +860,16 @@ static void dw_edma_abort_interrupt(struct dw_edma_chan *chan)
 	chan->status = EDMA_ST_IDLE;
 }
 
+/*
+ * [eDMA-relevant, HDMA no-op] Emulated-doorbell IRQ ack callback.
+ *
+ * Used in setups where a remote doorbell write substitutes for an MSI
+ * (e.g., simple PCIe glue or QEMU device model). Calls into HW-specific
+ * ack_emulated_irq op to deassert the underlying source.
+ *
+ * HDMA doesn't implement ack_emulated_irq, so this path is unused for HDMA
+ * (the allocation function returns early when the op is NULL).
+ */
 static void dw_edma_emul_irq_ack(struct irq_data *d)
 {
 	struct dw_edma *dw = irq_data_get_irq_chip_data(d);
@@ -731,6 +893,13 @@ static struct irq_chip dw_edma_emul_irqchip = {
 	.flags		= IRQCHIP_ONESHOT_SAFE | IRQCHIP_SKIP_SET_WAKE,
 };
 
+/*
+ * [eDMA-relevant, HDMA no-op] Allocate a virtual IRQ for the emulated
+ * doorbell mechanism. Only valid if the HW-specific layer provides
+ * ack_emulated_irq (HDMA's vtable leaves it NULL, so this function returns
+ * early as a no-op for HDMA). The returned virq is exposed via chip->db_irq
+ * so non-MSI setups can wire up a handler.
+ */
 static int dw_edma_emul_irq_alloc(struct dw_edma *dw)
 {
 	struct dw_edma_chip *chip = dw->chip;
@@ -764,6 +933,7 @@ static int dw_edma_emul_irq_alloc(struct dw_edma *dw)
 	return 0;
 }
 
+/* Release the emulated-IRQ virq allocated by dw_edma_emul_irq_alloc. */
 static void dw_edma_emul_irq_free(struct dw_edma *dw)
 {
 	struct dw_edma_chip *chip = dw->chip;
@@ -778,6 +948,7 @@ static void dw_edma_emul_irq_free(struct dw_edma *dw)
 	chip->db_offset = ~0;
 }
 
+/* Generic ISR helper for the emulated-doorbell IRQ path. */
 static inline irqreturn_t dw_edma_interrupt_emulated(void *data)
 {
 	struct dw_edma_irq *dw_irq = data;
@@ -797,6 +968,7 @@ static inline irqreturn_t dw_edma_interrupt_emulated(void *data)
 	return IRQ_NONE;
 }
 
+/* ISR helper specialized to write-direction channels. */
 static inline irqreturn_t dw_edma_interrupt_write_inner(int irq, void *data)
 {
 	struct dw_edma_irq *dw_irq = data;
@@ -806,6 +978,7 @@ static inline irqreturn_t dw_edma_interrupt_write_inner(int irq, void *data)
 				       dw_edma_abort_interrupt);
 }
 
+/* ISR helper specialized to read-direction channels. */
 static inline irqreturn_t dw_edma_interrupt_read_inner(int irq, void *data)
 {
 	struct dw_edma_irq *dw_irq = data;
@@ -815,6 +988,7 @@ static inline irqreturn_t dw_edma_interrupt_read_inner(int irq, void *data)
 				       dw_edma_abort_interrupt);
 }
 
+/* Top-level ISR for a write-direction-only IRQ vector (multi-vector mode). */
 static inline irqreturn_t dw_edma_interrupt_write(int irq, void *data)
 {
 	irqreturn_t ret = IRQ_NONE;
@@ -825,6 +999,7 @@ static inline irqreturn_t dw_edma_interrupt_write(int irq, void *data)
 	return ret;
 }
 
+/* Top-level ISR for a read-direction-only IRQ vector (multi-vector mode). */
 static inline irqreturn_t dw_edma_interrupt_read(int irq, void *data)
 {
 	irqreturn_t ret = IRQ_NONE;
@@ -835,6 +1010,11 @@ static inline irqreturn_t dw_edma_interrupt_read(int irq, void *data)
 	return ret;
 }
 
+/*
+ * Top-level ISR for the single-IRQ-vector case (e.g., snps_edda_data,
+ * xilinx_mdb_data both use irqs=1). Handles all channels' write + read
+ * interrupts plus the emulated-doorbell path in one entry point.
+ */
 static inline irqreturn_t dw_edma_interrupt_common(int irq, void *data)
 {
 	irqreturn_t ret = IRQ_NONE;
@@ -846,6 +1026,10 @@ static inline irqreturn_t dw_edma_interrupt_common(int irq, void *data)
 	return ret;
 }
 
+/*
+ * dmaengine callback: per-client channel resource allocation. This driver
+ * has no per-client setup beyond what device_config does, so it's a no-op.
+ */
 static int dw_edma_alloc_chan_resources(struct dma_chan *dchan)
 {
 	struct dw_edma_chan *chan = dchan2dw_edma_chan(dchan);
@@ -856,6 +1040,10 @@ static int dw_edma_alloc_chan_resources(struct dma_chan *dchan)
 	return 0;
 }
 
+/*
+ * dmaengine callback: per-client resource release. Frees any descriptors
+ * still in the vchan queue when the client detaches.
+ */
 static void dw_edma_free_chan_resources(struct dma_chan *dchan)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(5000);
@@ -873,6 +1061,24 @@ static void dw_edma_free_chan_resources(struct dma_chan *dchan)
 	}
 }
 
+/*
+ * Initialize all channels and register the dma_device with the dmaengine
+ * subsystem.
+ *
+ * For each channel:
+ *   - assign id/direction (wr first, then rd)
+ *   - compute ll_max (descriptors that fit in this channel's LL region)
+ *   - distribute IRQ vector ownership (which vector serves this channel)
+ *   - set wr_mask/rd_mask on the assigned dw_edma_irq
+ *   - copy MSI address+data from the IRQ vector into chan->msi
+ *   - attach dt_region to chan->vc.chan.private (for client-side device buf)
+ *   - call HW-specific ch_config to program the MSI registers
+ *
+ * Then publishes the dma_device with its caps (DMA_SLAVE, DMA_CYCLIC,
+ * DMA_PRIVATE, DMA_INTERLEAVE) and registers it via dma_async_device_register.
+ *
+ * After this call, clients can dma_request_chan() and use this device.
+ */
 static int dw_edma_channel_setup(struct dw_edma *dw, u32 wr_alloc, u32 rd_alloc)
 {
 	struct dw_edma_chip *chip = dw->chip;
@@ -883,16 +1089,34 @@ static int dw_edma_channel_setup(struct dw_edma *dw, u32 wr_alloc, u32 rd_alloc)
 	u32 i, ch_cnt;
 	u32 pos;
 
+	/*
+	 * Total dmaengine channels = write + read channels. The driver
+	 * exposes each direction as a separate dmaengine channel even
+	 * though HDMA's hardware pairs wr/rd register blocks.
+	 */
 	ch_cnt = dw->wr_ch_cnt + dw->rd_ch_cnt;
 	dma = &dw->dma;
 
+	/* dmaengine requires a clean channel list before registration. */
 	INIT_LIST_HEAD(&dma->channels);
 
+	/* ───────────────── Per-channel initialization ───────────────── */
 	for (i = 0; i < ch_cnt; i++) {
 		chan = &dw->chan[i];
 
+		/* Back-pointer so channel can reach IP-wide state. */
 		chan->dw = dw;
 
+		/*
+		 * Channel layout in dw->chan[]:
+		 *   indices [0 .. wr_ch_cnt - 1]            → write channels
+		 *   indices [wr_ch_cnt .. ch_cnt - 1]       → read channels
+		 *
+		 * chan->id is the per-direction index (0..wr_ch_cnt-1 for
+		 * write channels, 0..rd_ch_cnt-1 for read channels) — used
+		 * to index into the hardware's per-direction register blocks
+		 * and into chip->ll_region_{wr,rd}[].
+		 */
 		if (i < dw->wr_ch_cnt) {
 			chan->id = i;
 			chan->dir = EDMA_DIR_WRITE;
@@ -901,10 +1125,23 @@ static int dw_edma_channel_setup(struct dw_edma *dw, u32 wr_alloc, u32 rd_alloc)
 			chan->dir = EDMA_DIR_READ;
 		}
 
+		/* Initial software state — no config, no pending requests, idle. */
 		chan->configured = false;
 		chan->request = EDMA_REQ_NONE;
 		chan->status = EDMA_ST_IDLE;
 
+		/*
+		 * ll_max = number of LL slots in this channel's SRAM region
+		 *          minus 1 (the last slot is reserved for the link
+		 *          element that wraps the chain back to the start).
+		 *
+		 * Each LL element is 24 bytes (EDMA_LL_SZ), so the slot count
+		 * is region.sz / EDMA_LL_SZ. With 2 KB regions (default in
+		 * snps_edda_data) → 85 slots → 84 usable data slots.
+		 *
+		 * This limit determines when transfer_device() needs to split
+		 * a transfer into multiple chunks.
+		 */
 		if (chan->dir == EDMA_DIR_WRITE)
 			chan->ll_max = (chip->ll_region_wr[chan->id].sz / EDMA_LL_SZ);
 		else
@@ -915,6 +1152,19 @@ static int dw_edma_channel_setup(struct dw_edma *dw, u32 wr_alloc, u32 rd_alloc)
 			 str_write_read(chan->dir == EDMA_DIR_WRITE),
 			 chan->id, chan->ll_max);
 
+		/*
+		 * ───── Channel → IRQ vector assignment ─────
+		 *
+		 * Decide which dw->irq[] vector context this channel uses.
+		 *
+		 *   - Single-vector mode: everything goes to irq[0].
+		 *   - Multi-vector mode:
+		 *       write channels round-robin across irq[0..wr_alloc-1]
+		 *       read  channels round-robin across irq[wr_alloc..wr_alloc+rd_alloc-1]
+		 *
+		 * The modulo arithmetic distributes channels evenly when the
+		 * channel count is not a multiple of the vector count.
+		 */
 		if (dw->nr_irqs == 1)
 			pos = 0;
 		else if (chan->dir == EDMA_DIR_WRITE)
@@ -924,12 +1174,34 @@ static int dw_edma_channel_setup(struct dw_edma *dw, u32 wr_alloc, u32 rd_alloc)
 
 		irq = &dw->irq[pos];
 
+		/*
+		 * Record this channel's ownership in the vector's bitmask.
+		 * The ISR uses wr_mask/rd_mask to know which channels to
+		 * iterate over when this IRQ fires (filtering out channels
+		 * owned by other vectors).
+		 *
+		 * Note: BIT(chan->id) uses the per-direction channel ID,
+		 * not the global channel array index — wr_mask and rd_mask
+		 * are independent direction-specific bitmaps.
+		 */
 		if (chan->dir == EDMA_DIR_WRITE)
 			irq->wr_mask |= BIT(chan->id);
 		else
 			irq->rd_mask |= BIT(chan->id);
 
+		/* Back-pointer used by handle_int in the ISR. */
 		irq->dw = dw;
+
+		/*
+		 * Copy the MSI message (address + data) from the IRQ vector
+		 * into the channel. ch_config below uses chan->msi to program
+		 * the HDMA/eDMA channel's IMWr address/data registers, telling
+		 * hardware where to send completion/abort IMWrs.
+		 *
+		 * Since multiple channels can share a vector, multiple channels
+		 * may end up with the same chan->msi. Their events demux via
+		 * the INT_STATUS register in the ISR.
+		 */
 		memcpy(&chan->msi, &irq->msi, sizeof(chan->msi));
 
 		dev_vdbg(dev, "MSI:\t\tChannel %s[%u] addr=0x%.8x%.8x, data=0x%.8x\n",
@@ -938,28 +1210,72 @@ static int dw_edma_channel_setup(struct dw_edma *dw, u32 wr_alloc, u32 rd_alloc)
 			 chan->msi.address_hi, chan->msi.address_lo,
 			 chan->msi.data);
 
+		/*
+		 * vchan setup — register the desc free callback and embed
+		 * this channel into the dmaengine framework.
+		 *
+		 * chan->vc.chan.private is set to the per-channel data region
+		 * (BAR-resident device memory). This is what a dmaengine client
+		 * gets via chan->private — used for client-visible device-side
+		 * buffer addressing.
+		 */
 		chan->vc.desc_free = vchan_free_desc;
 		chan->vc.chan.private = chan->dir == EDMA_DIR_WRITE ?
 					&dw->chip->dt_region_wr[chan->id] :
 					&dw->chip->dt_region_rd[chan->id];
 
+		/* Register this channel with vchan; pushes it into dma->channels list. */
 		vchan_init(&chan->vc, dma);
 
+		/*
+		 * HW-specific one-time channel programming. For HDMA, this
+		 * writes msi_stop, msi_abort, and msi_msgdata registers with
+		 * the values captured above. For eDMA, programs the equivalent
+		 * IMWr registers.
+		 */
 		dw_edma_core_ch_config(chan);
 	}
 
-	/* Set DMA channel capabilities */
+	/* ───────────────── dma_device capability declaration ───────────────── */
+
+	/*
+	 * Advertise what transfer modes this device supports so dmaengine
+	 * clients can filter for compatible channels.
+	 *   DMA_SLAVE      — sg-list transfers (most clients)
+	 *   DMA_CYCLIC     — repeated buffer transfers (audio-style)
+	 *   DMA_PRIVATE    — channels not auto-assigned to clients (must dma_request_chan)
+	 *   DMA_INTERLEAVE — 2D-like transfers with inter-chunk gaps
+	 */
 	dma_cap_zero(dma->cap_mask);
 	dma_cap_set(DMA_SLAVE, dma->cap_mask);
 	dma_cap_set(DMA_CYCLIC, dma->cap_mask);
 	dma_cap_set(DMA_PRIVATE, dma->cap_mask);
 	dma_cap_set(DMA_INTERLEAVE, dma->cap_mask);
+
+	/*
+	 * Both directions supported globally — per-channel direction is
+	 * reported separately by dw_edma_device_caps().
+	 */
 	dma->directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
+
+	/* 4-byte slave bus width — descriptors handle alignment internally. */
 	dma->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
 	dma->dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+
+	/*
+	 * Residue is reported at descriptor (chunk) granularity — clients
+	 * polling tx_status see remaining bytes accurate to chunk boundary,
+	 * not byte-precise during an in-flight chunk.
+	 */
 	dma->residue_granularity = DMA_RESIDUE_GRANULARITY_DESCRIPTOR;
 
-	/* Set DMA channel callbacks */
+	/* ───────────────── dma_device callback wiring ───────────────── */
+
+	/*
+	 * Connect dmaengine subsystem callbacks to driver implementations.
+	 * These are invoked by clients via the standard dmaengine API
+	 * (dma_request_chan, dmaengine_prep_*, dmaengine_submit, etc.).
+	 */
 	dma->dev = chip->dev;
 	dma->device_alloc_chan_resources = dw_edma_alloc_chan_resources;
 	dma->device_free_chan_resources = dw_edma_free_chan_resources;
@@ -974,12 +1290,27 @@ static int dw_edma_channel_setup(struct dw_edma *dw, u32 wr_alloc, u32 rd_alloc)
 	dma->device_prep_dma_cyclic = dw_edma_device_prep_dma_cyclic;
 	dma->device_prep_interleaved_dma = dw_edma_device_prep_interleaved_dma;
 
+	/*
+	 * Max segment size — HDMA/eDMA can handle up to 4 GB per transfer
+	 * (transfer_size is 32-bit), so cap at U32_MAX to expose the full
+	 * hardware capability to clients.
+	 */
 	dma_set_max_seg_size(dma->dev, U32_MAX);
 
-	/* Register DMA device */
+	/*
+	 * Publish to the dmaengine subsystem — after this call, clients
+	 * can dma_request_chan(this device) and use it for transfers.
+	 * Returns 0 on success, negative errno on registration failure.
+	 */
 	return dma_async_device_register(dma);
 }
 
+/*
+ * Helper for IRQ distribution: increment per-direction allocation count
+ * (*alloc) by one, consuming one IRQ vector from the budget (*nr_irqs),
+ * subject to the cap of cnt channels. Used in a round-robin pattern to
+ * split available IRQ vectors evenly between wr and rd directions.
+ */
 static inline void dw_edma_dec_irq_alloc(int *nr_irqs, u32 *alloc, u16 cnt)
 {
 	if (*nr_irqs && *alloc < cnt) {
@@ -988,12 +1319,28 @@ static inline void dw_edma_dec_irq_alloc(int *nr_irqs, u32 *alloc, u16 cnt)
 	}
 }
 
+/* Helper: compute ceil(cnt / alloc) = number of channels per IRQ vector. */
 static inline void dw_edma_add_irq_mask(u32 *mask, u32 alloc, u16 cnt)
 {
 	while (*mask * alloc < cnt)
 		(*mask)++;
 }
 
+/*
+ * Allocate and register IRQ handlers for the IP.
+ *
+ * Two paths based on chip->nr_irqs:
+ *   - 1 IRQ:  single ISR (dw_edma_interrupt_common) handles all channels
+ *             and both directions. wr_alloc/rd_alloc both implicitly 1.
+ *   - N IRQs: distribute vectors across wr/rd channels round-robin via
+ *             dw_edma_dec_irq_alloc, register direction-specific ISRs.
+ *
+ * For each registered IRQ, captures the MSI address+data via
+ * get_cached_msi_msg into dw->irq[i].msi — these are later programmed
+ * into the channel context registers by dw_edma_core_ch_config.
+ *
+ * Returns the resulting wr_alloc/rd_alloc via output pointers.
+ */
 static int dw_edma_irq_request(struct dw_edma *dw,
 			       u32 *wr_alloc, u32 *rd_alloc)
 {
@@ -1006,18 +1353,45 @@ static int dw_edma_irq_request(struct dw_edma *dw,
 	u32 ch_cnt;
 	int irq;
 
+	/* Total dmaengine channels across both directions. */
 	ch_cnt = dw->wr_ch_cnt + dw->rd_ch_cnt;
 
+	/*
+	 * Sanity: the chip must report at least 1 IRQ vector and provide a
+	 * platform hook to translate vector index -> Linux IRQ number
+	 * (e.g., dw_edma_pcie_irq_vector wraps pci_irq_vector).
+	 */
 	if (chip->nr_irqs < 1 || !chip->ops->irq_vector)
 		return -EINVAL;
 
+	/*
+	 * Allocate the per-vector context array. One dw_edma_irq per IRQ
+	 * vector, used to: pass cookie back to ISR, hold this vector's
+	 * captured MSI msg (address+data), and track which channels this
+	 * vector services (wr_mask/rd_mask, set later in channel_setup).
+	 */
 	dw->irq = devm_kcalloc(dev, chip->nr_irqs, sizeof(*dw->irq), GFP_KERNEL);
 	if (!dw->irq)
 		return -ENOMEM;
 
 	if (chip->nr_irqs == 1) {
-		/* Common IRQ shared among all channels */
+		/*
+		 * Single-IRQ path — all channels share one vector.
+		 *
+		 * This is what both snps_edda_data and xilinx_mdb_data use
+		 * (irqs=1). One ISR (dw_edma_interrupt_common) processes
+		 * write + read events for all channels in one entry. ISR
+		 * must read INT_STATUS per channel to demux.
+		 */
+
+		/* Resolve vector 0 to a Linux IRQ number. */
 		irq = chip->ops->irq_vector(dev, 0);
+
+		/*
+		 * Register the common ISR. IRQF_SHARED allows other devices
+		 * to share this IRQ (rare in practice). Cookie &dw->irq[0]
+		 * is what the ISR receives as context.
+		 */
 		err = request_irq(irq, dw_edma_interrupt_common,
 				  IRQF_SHARED, dw->name, &dw->irq[0]);
 		if (err) {
@@ -1025,24 +1399,61 @@ static int dw_edma_irq_request(struct dw_edma *dw,
 			return err;
 		}
 
+		/*
+		 * Capture the MSI message the kernel programmed into the
+		 * PCIe MSI capability for this vector. We need its address
+		 * and data so HDMA/eDMA can emit IMWrs to the same target.
+		 * These values are later written into channel registers by
+		 * dw_edma_core_ch_config.
+		 */
 		if (irq_get_msi_desc(irq))
 			get_cached_msi_msg(irq, &dw->irq[0].msi);
 
 		dw->nr_irqs = 1;
 	} else {
-		/* Distribute IRQs equally among all channels */
+		/*
+		 * Multi-IRQ path — distribute vectors across channels so
+		 * each vector handles a subset, enabling per-vector ISR
+		 * affinity and parallel completion handling.
+		 *
+		 * Distribution policy:
+		 *   - First *wr_alloc vectors → write-direction ISRs
+		 *   - Next  *rd_alloc vectors → read-direction ISRs
+		 *   - Channels mod (alloc count) → assigned vector
+		 *     (channel-to-vector mapping happens later in
+		 *      dw_edma_channel_setup, here we just decide counts)
+		 */
 		int tmp = chip->nr_irqs;
 
+		/*
+		 * Decide wr/rd vector split. Loop alternately gives one
+		 * vector to wr, one to rd, until either we run out of
+		 * vectors or every channel has at least one vector.
+		 * Result: vectors as evenly split as possible.
+		 */
 		while (tmp && (*wr_alloc + *rd_alloc) < ch_cnt) {
 			dw_edma_dec_irq_alloc(&tmp, wr_alloc, dw->wr_ch_cnt);
 			dw_edma_dec_irq_alloc(&tmp, rd_alloc, dw->rd_ch_cnt);
 		}
 
+		/*
+		 * Compute channels-per-vector (ceil division) used later
+		 * for the channel→vector assignment via modulo arithmetic.
+		 * Stored in wr_mask/rd_mask locals (slight naming abuse).
+		 */
 		dw_edma_add_irq_mask(&wr_mask, *wr_alloc, dw->wr_ch_cnt);
 		dw_edma_add_irq_mask(&rd_mask, *rd_alloc, dw->rd_ch_cnt);
 
+		/* Register an ISR for each of the (wr_alloc + rd_alloc) vectors. */
 		for (i = 0; i < (*wr_alloc + *rd_alloc); i++) {
 			irq = chip->ops->irq_vector(dev, i);
+
+			/*
+			 * First *wr_alloc vectors get the write-only ISR;
+			 * remaining vectors get the read-only ISR. The ISRs
+			 * use wr_mask/rd_mask on their dw_edma_irq context
+			 * to know which channels to scan.
+			 */
 			err = request_irq(irq,
 					  i < *wr_alloc ?
 						dw_edma_interrupt_write :
@@ -1051,20 +1462,45 @@ static int dw_edma_irq_request(struct dw_edma *dw,
 					  &dw->irq[i]);
 			if (err)
 				goto err_irq_free;
+
+			/*
+			 * Capture this vector's MSI address+data for later
+			 * programming into HDMA/eDMA channel registers.
+			 */
 			msi_desc = irq_get_msi_desc(irq);
 			if (msi_desc) {
 				get_cached_msi_msg(irq, &dw->irq[i].msi);
+
+				/*
+				 * MSI quirk: standard PCIe MSI uses one
+				 * address per function with consecutive
+				 * data values (vector 0 = base, vector 1
+				 * = base+1, etc.). Only vector 0's data
+				 * is reported by get_cached_msi_msg, so
+				 * synthesize subsequent vectors' data
+				 * values by adding the vector index.
+				 *
+				 * MSI-X is exempt — each entry has fully
+				 * independent address+data already stored
+				 * in the MSI-X table.
+				 */
 				if (!msi_desc->pci.msi_attrib.is_msix)
 					dw->irq[i].msi.data = dw->irq[0].msi.data + i;
 			}
 		}
 
+		/* Record how many IRQs we successfully registered. */
 		dw->nr_irqs = i;
 	}
 
 	return 0;
 
 err_irq_free:
+	/*
+	 * Roll back any IRQs registered so far on the multi-IRQ path. We
+	 * decrement i first because the loop above already incremented past
+	 * the failing index.
+	 */
 	for  (i--; i >= 0; i--) {
 		irq = chip->ops->irq_vector(dev, i);
 		free_irq(irq, &dw->irq[i]);
@@ -1073,6 +1509,28 @@ err_irq_free:
 	return err;
 }
 
+/*
+ * Bus-agnostic core probe — called by the bus glue (dw_edma_pcie_probe
+ * or any other platform driver) after the chip struct is fully populated
+ * with BAR mappings, IRQ counts, channel counts, and region descriptors.
+ *
+ * Steps:
+ *   1. Allocate dw_edma instance and link it to the chip.
+ *   2. Register HW-specific vtable (HDMA-v0 for HDMA_NATIVE map format,
+ *      eDMA-v0 for legacy).
+ *   3. Discover channel counts (min of chip config, HW-reported count,
+ *      and compile-time EDMA_MAX_*_CH).
+ *   4. Allocate dw_edma_chan array.
+ *   5. Disable HW (off) for clean initial state.
+ *   6. Request IRQ vectors via dw_edma_irq_request.
+ *   7. Allocate emulated-IRQ if HW supports it.
+ *   8. Configure channels and register dma_device via dw_edma_channel_setup.
+ *   9. Turn on debugfs.
+ *
+ * Returns 0 on success or negative errno on failure.
+ *
+ * Public symbol — exported for use by platform drivers (see edma.h).
+ */
 int dw_edma_probe(struct dw_edma_chip *chip)
 {
 	struct device *dev;
@@ -1158,6 +1616,15 @@ err_irq_free:
 }
 EXPORT_SYMBOL_GPL(dw_edma_probe);
 
+/*
+ * Bus-agnostic core teardown — counterpart of dw_edma_probe.
+ *
+ * Disables HW, frees IRQs, unregisters dma_device from dmaengine, and
+ * releases the emulated-IRQ if it was allocated. The chip itself
+ * (BAR mappings, etc.) is freed by the bus-specific remove that called us.
+ *
+ * Public symbol — exported for use by platform drivers (see edma.h).
+ */
 int dw_edma_remove(struct dw_edma_chip *chip)
 {
 	struct dw_edma_chan *chan, *_chan;
